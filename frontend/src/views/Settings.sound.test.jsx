@@ -58,7 +58,7 @@ let host, root
 const setAudioSession = value => Object.defineProperty(navigator, 'audioSession', { value, configurable: true, writable: true })
 beforeEach(() => {
   mocks.S = {
-    unit: 'kg', restSec: 90, restPauseSec: 15, sound: true, soundOnSilent: false, effort: 'none',
+    unit: 'kg', restSec: 90, restPauseSec: 15, sound: true, soundPauseMusic: false, effort: 'none',
     gifSize: 'full', workouts: [], routines: [], exWeights: {},
   }
   setAudioSession({ type: 'auto' })
@@ -107,12 +107,12 @@ describe('Settings — play sounds when the phone is on silent', () => {
     expect(rowTitled('Play sounds when the phone is on silent')).toBeUndefined()
   })
 
-  it('writes soundOnSilent to the store', () => {
+  it('writes soundPauseMusic to the store', () => {
     mount()
     const sw = switchIn(rowTitled('Play sounds when the phone is on silent'))
     expect(sw).toBeTruthy()
     act(() => { sw.click() })
-    expect(mocks.S.soundOnSilent).toBe(true)
+    expect(mocks.S.soundPauseMusic).toBe(true)
   })
 })
 

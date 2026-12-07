@@ -349,7 +349,7 @@ export default function Settings() {
       {S.sound && playOnSilentSupported() && (
         <Row icon="bell" iconTint="var(--orange)" title={t('Play sounds when the phone is on silent')}
           subtitle={t('Music playing on this phone stops during a workout and does not resume by itself.')}>
-          <Switch checked={!!S.soundOnSilent} onChange={v => update(s => { s.soundOnSilent = v })} />
+          <Switch checked={!!S.soundPauseMusic} onChange={v => update(s => { s.soundPauseMusic = v })} />
         </Row>
       )}
       <Row icon="sun" iconTint="var(--yellow)" title={t('Flash screen when timer ends')}>

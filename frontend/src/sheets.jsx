@@ -1779,6 +1779,10 @@ function CompletedWorkoutExports({ w, prs = [], e1prs = [] }) {
   }
 
   return <>
+    <h4 className="sec" style={{ textAlign: 'left' }}>{t('What you just trained')}</h4>
+    <div ref={mapRef}>
+      <BodyMap load={load} body={st.body} onReady={() => setMapReady(true)} />
+    </div>
     <section className="ai-session-card">
       <h4>{t('Make every session count')}</h4>
       <p>{t('Send this workout to your AI coach. It compares it with your history and tells you what to aim for next.')}</p>
@@ -1794,10 +1798,6 @@ function CompletedWorkoutExports({ w, prs = [], e1prs = [] }) {
         onChange={e => { noteRef.current = e.target.value; setNote(e.target.value) }} onBlur={saveNote} />
       <AiShareButtons getText={handoff} getLinkText={compactHandoff} />
     </section>
-    <h4 className="sec" style={{ textAlign: 'left' }}>{t('What you just trained')}</h4>
-    <div ref={mapRef}>
-      <BodyMap load={load} body={st.body} onReady={() => setMapReady(true)} />
-    </div>
     <div style={{ height: 10 }} />
     <div className="row" style={{ gap: 8 }}>
       <Button variant="ghost" icon="upload" onClick={share} disabled={!!busy} style={{ flex: 1 }} aria-busy={busy === 'share'}>

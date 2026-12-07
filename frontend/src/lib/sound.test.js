@@ -180,10 +180,10 @@ describe('play on silent (Settings switch, WebKit only)', () => {
     expect(session.type).toBe('playback')
   })
 
-  it("off: hands the choice back to the browser ('auto')", () => {
+  it("off: 'ambient', which mixes with music from another app instead of pausing it", () => {
     sound.setPlayOnSilent(true)
     sound.setPlayOnSilent(false)
-    expect(session.type).toBe('auto')
+    expect(session.type).toBe('ambient')
   })
 
   it('is a no-op in a browser without navigator.audioSession', () => {

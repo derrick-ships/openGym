@@ -11,11 +11,23 @@ import Icon from '../components/Icon.jsx'
 import { Button } from '../components/ui.jsx'
 import { askAddDeviceData } from '../sheets.jsx'
 
+// An invite link (`/?invite=CODE`) fills the code and opens the sign-up sheet, so a friend only
+// taps the link and confirms a passkey. The param is read once and removed from the address bar,
+// so a home-screen icon saved afterwards does not carry a used code.
+const INVITE = (() => {
+  try {
+    const u = new URL(window.location.href)
+    const c = (u.searchParams.get('invite') || '').trim().toUpperCase().slice(0, 40)
+    if (c) { u.searchParams.delete('invite'); window.history.replaceState(window.history.state, '', u.pathname + u.search + u.hash) }
+    return c
+  } catch (e) { return '' }
+})()
+
 function RegisterSheet({ close }) {
   const { setUser, pushState, pullState, loadConfig } = useStore()
   const config = useStore(s => s.config)
   const [name, setName] = useState('')
-  const [code, setCode] = useState('')
+  const [code, setCode] = useState(INVITE)
   const inviteOnly = !!config?.invite_only
   const ref = useRef(null)
   useEffect(() => { setTimeout(() => ref.current?.focus(), 250) }, [])
@@ -53,6 +65,7 @@ export default function Login() {
   const config = useStore(s => s.config)
   const canGuest = guestAllowed(config)
   const [oauthReturn] = useState(() => readOAuthReturn())
+  useEffect(() => { if (INVITE) useUI.getState().openSheet(close => <RegisterSheet close={close} />) }, [])
   const continueToOAuth = () => {
     if (!oauthReturn) return false
     window.location.replace(oauthReturn)

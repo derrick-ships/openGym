@@ -6,7 +6,9 @@
 //     silent, so the timer was mute exactly where it mattered. The only way out is the
 //     'playback' audio-session type (iOS 17+), which is exclusive: it pauses whatever else the
 //     phone is playing, and WebKit never tells that app it may resume. Hence a setting
-//     (setPlayOnSilent), off by default, rather than something done for everyone.
+//     (setPlayOnSilent), off by default, rather than something done for everyone. Off sets
+//     'ambient' explicitly rather than 'auto': 'ambient' always mixes with music from another
+//     app (AirPods keep playing, the beep plays on top), while 'auto' left the choice to WebKit.
 //  2. Locking the screen or switching apps moves a running context to 'interrupted'. WebKit
 //     only brings it back by itself if it was running when the interruption began; a context
 //     that was suspended comes back suspended, and a suspended context makes no sound. So every
@@ -74,8 +76,10 @@ export function unlock(enabled) {
 // a WebKit with the audio-session API (iOS 17+) on a device that has a ring/silent switch or its
 // Control Centre equivalent — iPhone, or an iPad (which reports itself as a Mac with a touch
 // screen). macOS Safari has the API but no switch, and other browsers have neither.
-// 'playback' ignores the switch; 'auto' is the browser's own choice (Ambient for a page like
-// this one). Applied by App.jsx whenever the setting is loaded or changed.
+// 'playback' ignores the switch but pauses other audio; 'ambient' mixes with it. Applied by
+// App.jsx whenever the setting is loaded or changed. The setting was stored as `soundOnSilent`
+// until v1.4.6; it is `soundPauseMusic` now so profiles that turned the old one on go back to
+// mixing with music, since stopped music was the reported problem.
 export const playOnSilentSupported = () => {
   if (typeof navigator === 'undefined' || !navigator.audioSession) return false
   const ua = navigator.userAgent || ''
@@ -83,7 +87,7 @@ export const playOnSilentSupported = () => {
 }
 export function setPlayOnSilent(on) {
   if (!playOnSilentSupported()) return
-  try { navigator.audioSession.type = on ? 'playback' : 'auto' } catch (e) { /* */ }
+  try { navigator.audioSession.type = on ? 'playback' : 'ambient' } catch (e) { /* */ }
 }
 
 

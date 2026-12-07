@@ -68,7 +68,7 @@ function Shell() {
   const { S, user, ready } = useStore()
   // iOS: whether timer sounds get past the ring/silent switch (Settings → Sounds). Page-level,
   // so it is applied here on load and on change rather than at each beep.
-  useEffect(() => { setPlayOnSilent(!!S.soundOnSilent) }, [S.soundOnSilent])
+  useEffect(() => { setPlayOnSilent(!!S.soundPauseMusic) }, [S.soundPauseMusic])
   const isGuest = useStore(s => s.isGuest())
   // An OAuth continuation must take precedence over a stale local/guest profile: the browser
   // still needs the passkey screen so it can establish the server session before retrying the

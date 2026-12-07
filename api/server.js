@@ -1413,6 +1413,30 @@ function assetUsage(uid) {
   }, 0);
 }
 
+// Uploaded images nothing points at any more (an exercise whose picture was replaced, or an
+// upload whose profile save never landed) used to stay on disk forever and count against the
+// quota, until uploads failed with IMAGE_QUOTA and nothing could free space. Each upload now
+// sweeps them first. Only files older than a day go: the phone uploads the file before its
+// profile save references it, and that save can sit in an offline queue for a while.
+const ORPHAN_ASSET_GRACE_MS = 24 * 60 * 60 * 1000;
+function sweepOrphanAssets(uid, state, now = Date.now()) {
+  if (!state) return 0; // no profile to check against: never guess
+  const keep = new Set((Array.isArray(state.customEx) ? state.customEx : []).map(e => e?.media?.id).filter(Boolean));
+  const dir = uploadDir(uid);
+  let entries;
+  try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return 0; }
+  let removed = 0;
+  for (const entry of entries) {
+    if (!entry.isFile() || keep.has(entry.name) || !isSafeId(entry.name)) continue;
+    const file = path.join(dir, entry.name);
+    try {
+      if (now - fs.statSync(file).mtimeMs < ORPHAN_ASSET_GRACE_MS) continue;
+      fs.unlinkSync(file); removed++;
+    } catch { /* best effort: a file we cannot remove just keeps counting */ }
+  }
+  return removed;
+}
+
 /* ---------- push notifications (Web Push / VAPID) ---------- */
 const vapidFile = path.join(DATA, 'vapid.json');
 let vapid;
@@ -2259,7 +2283,7 @@ const routes = {
     if (!S) return json(res, 200, { state: null, revision: record.etag });
     const state = { unit: S.unit || 'kg' };
     if (scope === 'exercise:read') state.customEx = S.customEx || [];
-    if (scope === 'routine:read') Object.assign(state, { routines: S.routines || [], week: S.week || {}, dayPlan: S.dayPlan || {}, customEx: S.customEx || [] });
+    if (scope === 'routine:read') Object.assign(state, { routines: S.routines || [], week: S.week || {}, dayPlan: S.dayPlan || {}, customEx: S.customEx || [], tz: S.reminder?.tz || null });
     if (scope === 'workout:read') state.workouts = S.workouts || [];
     if (scope === 'bodyweight:read') Object.assign(state, { bodyweight: S.bodyweight || [], targetW: S.targetW || null, athlete: S.athlete });
     if (scope === 'progress:read') Object.assign(state, { workouts: S.workouts || [], routines: S.routines || [], customEx: S.customEx || [], exWeights: S.exWeights || {} });
@@ -2751,6 +2775,7 @@ const routes = {
     }
     return withAssetLock(user.id, async () => {
       let usage;
+      try { sweepOrphanAssets(user.id, readStateRecord(user.id).state); } catch { /* sweep is best effort */ }
       try { usage = assetUsage(user.id); }
       catch (e) { return storageFailure(res, e); }
       if (usage + image.bytes.length > IMAGE_QUOTA_BYTES) {
@@ -2797,7 +2822,9 @@ const routes = {
       if (prior) {
         if (prior.hash !== hash) return json(res, 409, { error: 'idempotency key was already used for another request' });
         const priorWorkout = (current.state?.workouts || []).find(workout => workout.id === prior.resultId);
-        if (!priorWorkout) return storageFailure(res, new StorageCorruptError(receiptFile, new Error('workout receipt target is missing')));
+        // The user deleted this workout on the phone after the agent recorded it. That is a normal
+        // edit, not corruption: say so plainly instead of a 503 the agent would retry forever.
+        if (!priorWorkout) return json(res, 409, { error: 'this workout was already recorded with this request_id and the user has since deleted it; do not re-record it unless the user asks, and then use a new request_id', code: 'workout_deleted', workout_id: prior.resultId || null });
         // Upgrade-era MCP receipts have the original strong ETag but no numeric rev. Keep that
         // validator as the replay identity and omit rev rather than claiming the current count.
         const replay = { workout: priorWorkout, revision: prior.revision || current.etag };
@@ -2875,8 +2902,15 @@ const routes = {
       try { record = readStateRecord(grant.uid, { fresh: true }); } catch (e) { return storageFailure(res, e); }
       const S = record.state || { routines: [], week: {}, dayPlan: {}, customEx: [], workouts: [], bodyweight: [] };
       const proposals = Array.isArray(S.proposals) ? S.proposals : [];
+      // Same request id must mean the same draft: a model that reuses its id with a revised
+      // routine would otherwise get 200 with the old draft and believe the revision was saved.
+      const { request_id: _ignored, ...draftBody } = body;
+      const draftHash = requestHash(canonicalValue(draftBody.routine || draftBody));
       const prior = proposals.find(p => p.requestId === key);
-      if (prior) return json(res, 200, { proposal: prior, revision: record.etag }, { ETag: record.etag });
+      if (prior) {
+        if (prior.requestHash && prior.requestHash !== draftHash) return json(res, 409, { error: 'idempotency key was already used for another request' });
+        return json(res, 200, { proposal: prior, revision: record.etag }, { ETag: record.etag });
+      }
       if (proposals.length >= MAX_PROPOSALS) return json(res, 409, { error: 'proposal history is full; review existing proposals first' });
       const expected = normalizeIfMatch(req.headers['if-match']);
       if (!expected) return json(res, 428, { error: 'If-Match precondition required' });
@@ -2899,7 +2933,7 @@ const routes = {
         return clean;
       });
       const proposal = {
-        id: crypto.randomBytes(12).toString('base64url'), requestId: key, status: 'pending',
+        id: crypto.randomBytes(12).toString('base64url'), requestId: key, requestHash: draftHash, status: 'pending',
         created: new Date().toISOString(), routine: JSON.parse(JSON.stringify({ name: String(draft.name).trim().slice(0, 100), emoji: typeof draft.emoji === 'string' ? draft.emoji.slice(0, 16) : null, ex: cleanExercises }))
       };
       S.proposals = [...proposals, proposal];
@@ -3261,6 +3295,7 @@ async function uploadMcpExerciseImage(req, res, id) {
       return json(res, status, { error: error.message || 'image could not be processed', code: error.code || 'IMAGE_INVALID' });
     }
     let usage;
+    sweepOrphanAssets(grant.uid, current.state);
     try { usage = assetUsage(grant.uid); } catch (error) { return storageFailure(res, error); }
     if (usage + normalized.bytes.length > IMAGE_QUOTA_BYTES) return json(res, 413, { error: 'image quota exceeded', code: 'IMAGE_QUOTA', quota_bytes: IMAGE_QUOTA_BYTES, used_bytes: usage });
     let assetId;

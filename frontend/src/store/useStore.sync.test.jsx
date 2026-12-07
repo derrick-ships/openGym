@@ -278,14 +278,17 @@ describe('ordering', () => {
   // rather than overwritten by it, and the merge is what boot pushes.
   it('boot keeps a change made during its pull and pushes the merge', async () => {
     vi.useFakeTimers()
-    useStore.setState({ S: clone(DEF), user: { id: 'user-1' }, ready: false })
+    // Timezone already stamped, as it is after the first boot on this device; otherwise boot
+    // stamps it and that is a second, separate push.
+    const reminder = { ...DEF.reminder, tz: Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC' }
+    useStore.setState({ S: { ...clone(DEF), reminder }, user: { id: 'user-1' }, ready: false })
     localStorage.setItem('gym_user', JSON.stringify({ id: 'user-1' }))
     api.mockImplementation(async (path, opts) => {
       if (path === '/api/config') return { allow_guest: true }
       if (path === '/api/me') return { user: { id: 'user-1', name: 'One' } }
       if (path === '/api/data' && !opts) {
         useStore.getState().update(s => { s.restSec = 30 })   // a change while the pull is in flight
-        return { state: { ...clone(DEF), _ts: 10, routines: [routine('r')], _rev: 1 }, rev: 1 }
+        return { state: { ...clone(DEF), reminder, _ts: 10, routines: [routine('r')], _rev: 1 }, rev: 1 }
       }
       return { ok: true, rev: 2 }
     })

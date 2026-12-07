@@ -263,6 +263,23 @@ export const getRoutine = {
   }
 }
 
+// "Today" on the user's clock, not the gateway's: the container runs in UTC, so an evening question
+// from the Americas would otherwise get tomorrow's routine. The app stamps its timezone into
+// `reminder.tz` on every load; the HTTP gateway's routine:read scope returns it as `tz`.
+export function userToday(S, now = new Date()) {
+  const tz = S?.tz || S?.reminder?.tz
+  if (tz) {
+    try {
+      const p = new Intl.DateTimeFormat('en-CA', { timeZone: tz, year: 'numeric', month: '2-digit', day: '2-digit' }).formatToParts(now)
+      const g = t => p.find(x => x.type === t)?.value
+      const iso = `${g('year')}-${g('month')}-${g('day')}`
+      return { iso, weekday: new Date(iso + 'T12:00:00Z').getUTCDay() }
+    } catch { /* unknown zone: fall back to the gateway clock */ }
+  }
+  const iso = now.getFullYear() + '-' + String(now.getMonth() + 1).padStart(2, '0') + '-' + String(now.getDate()).padStart(2, '0')
+  return { iso, weekday: now.getDay() }
+}
+
 /** get_week_plan — what's scheduled each weekday + today. */
 export const getWeekPlan = {
   name: 'get_week_plan',
@@ -271,9 +288,7 @@ export const getWeekPlan = {
   handler: (_, context) => {
     const S = stateOf(context)
     if (!S) return noState()
-    const today = new Date()
-    const isoToday = today.getFullYear() + '-' + String(today.getMonth() + 1).padStart(2, '0') + '-' + String(today.getDate()).padStart(2, '0')
-    const todayWd = today.getDay()
+    const { iso: isoToday, weekday: todayWd } = userToday(S)
     return {
       today: isoToday,
       weekdays: [0, 1, 2, 3, 4, 5, 6].map(d => {
@@ -629,8 +644,7 @@ export const previewSession = {
   handler: ({ routine_id, date }, context) => {
     const S = stateOf(context)
     if (!S) return noState()
-    const now = new Date()
-    const iso = date || (now.getFullYear() + '-' + String(now.getMonth() + 1).padStart(2, '0') + '-' + String(now.getDate()).padStart(2, '0'))
+    const iso = date || userToday(S).iso
 
     let r
     if (routine_id) {

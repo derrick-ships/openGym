@@ -752,11 +752,12 @@ export const useStore = create((set, get) => {
         const me = await api('/api/me')
         get().setUser(me.user)
         await get().pullState()
-        // Re-stamp the reminder's timezone on every load — keeps it correct if you're travelling,
-        // without needing to revisit Settings.
+        // Re-stamp the timezone on every load — keeps the reminder correct if you're travelling,
+        // and gives MCP agents the user's own "today" (they run on a UTC server), even with the
+        // reminder off.
         const tz = localTZ()
-        if (get().S.reminder?.on && get().S.reminder.tz !== tz) {
-          get().update(s => { s.reminder = { ...s.reminder, tz } })
+        if (tz && get().S.reminder?.tz !== tz) {
+          get().update(s => { s.reminder = { ...(s.reminder || { on: false, time: '08:00' }), tz } })
         }
       } catch (e) {
         if (e.status === 401) get().setUser(null)

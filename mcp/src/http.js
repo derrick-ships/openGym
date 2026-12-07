@@ -211,24 +211,78 @@ async function readFormBody(req) {
   return new URLSearchParams(Buffer.concat(chunks).toString('utf8'))
 }
 
-async function apiJson(path, token, options = {}) {
-  const headers = { Accept: 'application/json', Authorization: `Bearer ${token}`, ...(options.headers || {}) }
-  const response = await fetch(API_BASE + path, { ...options, headers })
-  const data = await response.json().catch(() => ({}))
-  if (!response.ok) {
-    const error = new Error(data.error || `API HTTP ${response.status}`)
-    error.status = response.status; error.data = data
-    throw error
-  }
-  return data
+const API_TIMEOUT_MS = Number(process.env.OPENGYM_API_TIMEOUT_MS || 15000)
+const API_RETRY_DELAY_MS = Number(process.env.OPENGYM_API_RETRY_DELAY_MS || 150)
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms))
+
+// A request is safe to send twice when it is a read, or a write carrying an Idempotency-Key:
+// the API stores a receipt per (user, key) and replays the first result for an identical
+// retry (409 for a different payload), checking the receipt before the If-Match precondition.
+function isRetryable(options) {
+  const method = String(options.method || 'GET').toUpperCase()
+  if (method === 'GET' || method === 'HEAD') return true
+  const headers = options.headers || {}
+  return Object.keys(headers).some(name => name.toLowerCase() === 'idempotency-key' && headers[name])
 }
 
+async function apiJson(path, token, options = {}) {
+  const headers = { Accept: 'application/json', Authorization: `Bearer ${token}`, ...(options.headers || {}) }
+  const attempts = isRetryable(options) ? 2 : 1
+  let lastError
+  for (let attempt = 1; attempt <= attempts; attempt++) {
+    let response
+    try {
+      response = await fetch(API_BASE + path, { ...options, headers, signal: AbortSignal.timeout(API_TIMEOUT_MS) })
+    } catch (cause) {
+      // Network error or timeout: nothing reached (or came back from) the API.
+      lastError = Object.assign(new Error(cause?.name === 'TimeoutError' ? 'API request timed out' : `API unreachable: ${cause?.cause?.code || cause?.message || 'fetch failed'}`), { code: 'API_UNAVAILABLE', status: 503 })
+      if (attempt < attempts) { await sleep(API_RETRY_DELAY_MS); continue }
+      throw lastError
+    }
+    const data = await response.json().catch(() => ({}))
+    if (response.ok) return data
+    const error = new Error(data.error || `API HTTP ${response.status}`)
+    error.status = response.status; error.data = data
+    // A 401 mid-session means the grant was revoked or expired after it was introspected:
+    // forget the cached verdict so the very next HTTP request is re-checked and answered 401.
+    if (response.status === 401) introspectCache.delete(token)
+    const transient = (response.status === 502 || response.status === 503) && data.error !== 'storage_corrupt'
+    if (transient && attempt < attempts) { lastError = error; await sleep(API_RETRY_DELAY_MS); continue }
+    throw error
+  }
+  throw lastError
+}
+
+// Every HTTP request used to cost a round trip to /api/mcp/introspect. A positive verdict is
+// reused for a few seconds, never past the grant's own expiry. The API still validates the
+// bearer on every data call, so a revoked token can read nothing during the window; it just
+// keeps a session open for at most INTROSPECT_TTL_MS longer, and any 401 from a data call
+// drops the entry (see apiJson). Failures are never cached.
+const INTROSPECT_TTL_MS = Number(process.env.MCP_INTROSPECT_TTL_MS ?? 10000)
+const INTROSPECT_CACHE_MAX = 500
+const introspectCache = new Map() // token -> { data, until }
+
 async function introspect(token) {
+  const now = Date.now()
+  const hit = introspectCache.get(token)
+  if (hit && hit.until > now) return hit.data
+  introspectCache.delete(token)
   const data = await apiJson('/api/mcp/introspect', token)
   if (data.grant?.audience && data.grant.audience !== PUBLIC_URL) {
     const error = new Error('token audience does not match this MCP resource')
     error.status = 401
     throw error
+  }
+  if (INTROSPECT_TTL_MS > 0) {
+    const expires = Number(data.grant?.expires)
+    const until = Math.min(now + INTROSPECT_TTL_MS, Number.isFinite(expires) && expires > 0 ? expires : Infinity)
+    if (until > now) {
+      if (introspectCache.size >= INTROSPECT_CACHE_MAX) {
+        for (const [key, entry] of introspectCache) if (entry.until <= now) introspectCache.delete(key)
+        if (introspectCache.size >= INTROSPECT_CACHE_MAX) introspectCache.delete(introspectCache.keys().next().value)
+      }
+      introspectCache.set(token, { data, until })
+    }
   }
   return data
 }
@@ -486,7 +540,8 @@ function makeServer(token, grantedScopes = []) {
       },
       async ({ workout, request_id }) => {
         try {
-          const snapshot = await apiJson('/api/mcp/state?scope=workout:write', token)
+          // Only the validator is needed; /revision skips building a state snapshot.
+          const snapshot = await apiJson('/api/mcp/revision?scope=workout:write', token)
           const result = await apiJson('/api/mcp/workouts', token, {
             method: 'POST', headers: {
               'Content-Type': 'application/json', 'If-Match': snapshot.revision,

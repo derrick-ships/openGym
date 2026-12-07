@@ -135,17 +135,47 @@ function readState(uid) {
   recoverStateTxn(uid);
   return readJson(stateFile(uid), { missing: null });
 }
-function readStateRecord(uid) {
+// Parsed state + etag per user, keyed by the file's identity (mtime, size, inode). Every
+// /api/mcp/state and /api/mcp/revision call used to read, parse and SHA-256 the whole profile;
+// a stat is far cheaper. Writers replace the file by rename (new inode) and also clear the cache
+// in durableStateWrite, so a write made by this process is never served stale.
+// The cached object is shared: callers must treat record.state as read-only. A caller that
+// mutates it (proposal create/approve) passes { fresh: true } and gets a private, uncached copy.
+const stateRecordCache = new Map(); // uid -> { key, record }
+const STATE_RECORD_CACHE_MAX = 64;
+const statKey = st => `${st.mtimeMs}:${st.size}:${st.ino}`;
+function invalidateStateRecords() { stateRecordCache.clear(); }
+function readStateRecord(uid, { fresh = false } = {}) {
   recoverStateTxn(uid);
   const file = stateFile(uid);
-  const raw = fs.existsSync(file) ? fs.readFileSync(file) : null;
-  if (raw === null) return { state: null, etag: '"0"' };
+  let st;
+  try { st = fs.statSync(file); }
+  catch (error) {
+    if (error?.code === 'ENOENT') { stateRecordCache.delete(uid); return { state: null, etag: '"0"' }; }
+    throw error;
+  }
+  const key = statKey(st);
+  if (!fresh) {
+    const hit = stateRecordCache.get(uid);
+    if (hit && hit.key === key) return hit.record;
+  }
+  const raw = fs.readFileSync(file);
   let state;
   try { state = JSON.parse(raw.toString('utf8')); }
   catch (error) { throw new StorageCorruptError(file, error); }
   if (!state || typeof state !== 'object' || Array.isArray(state)) throw new StorageCorruptError(file, new Error('state is not an object'));
   storedStateRevision(uid, state);
-  return { state, etag: etagFor(raw) };
+  const record = { state, etag: etagFor(raw) };
+  if (!fresh) {
+    // Re-stat after the read so a replace that raced it is never cached as (old key, new bytes).
+    let after = null;
+    try { after = statKey(fs.statSync(file)); } catch {}
+    if (after === key) {
+      if (stateRecordCache.size >= STATE_RECORD_CACHE_MAX) stateRecordCache.delete(stateRecordCache.keys().next().value);
+      stateRecordCache.set(uid, { key, record });
+    }
+  }
+  return record;
 }
 function storedStateRevision(uid, state) {
   const revision = state?._rev;
@@ -174,11 +204,13 @@ function writeState(uid, state, currentState = readStateRecord(uid).state) {
 // full filesystem without filling a developer or production volume.
 let testStateWriteFailures = Math.max(0, Math.floor(Number(process.env.OPENGYM_TEST_FAIL_STATE_WRITES) || 0));
 function durableStateWrite(file, content) {
+  invalidateStateRecords();
   if (testStateWriteFailures > 0) {
     testStateWriteFailures--;
     throw Object.assign(new Error('test-injected full-disk state write failure'), { code: 'ENOSPC' });
   }
-  durableAtomicWrite(file, content, 0o600);
+  try { durableAtomicWrite(file, content, 0o600); }
+  finally { invalidateStateRecords(); }
 }
 // A single API process is the intended deployment. This queue still makes the read/compare/write
 // section atomic when two HTTP requests arrive in the same event-loop turn; a second writer must
@@ -597,7 +629,9 @@ function recoverStateTxn(uid) {
   // crash is safe because both writes are complete-file replacements and the receipt is keyed.
   // Validate an existing receipt first so a corrupt/conflicting journal can never overwrite a
   // good profile copy that was already acknowledged.
+  invalidateStateRecords();
   durableAtomicWrite(stateFile(uid), text, 0o600);
+  invalidateStateRecords();
   if (!prior) receipts.entries.push(receipt);
   // Always persist, even when an in-memory receipt already exists from an earlier failed save.
   // Only the on-disk receipt makes a retry idempotent after a process restart.
@@ -779,6 +813,7 @@ function registrationMetadata(body) {
     redirectUris, grantTypes, responseTypes, tokenEndpointAuthMethod, scope: scope.join(' '), createdAt: new Date().toISOString()
   };
 }
+const GRANT_LASTUSED_PERSIST_MS = 30 * 1000;
 function grantFor(req) {
   if (grantsError || dbError) return null;
   const auth = String(req.headers.authorization || '');
@@ -786,9 +821,14 @@ function grantFor(req) {
   const hash = grantHash(auth.slice(7).trim());
   const g = grants.grants.find(x => x.tokenHash === hash && !x.revoked && (!x.expires || x.expires > Date.now()));
   if (!g || !db.users.some(u => u.id === g.uid && !u.disabled)) return null;
-  g.lastUsed = Date.now();
-  // Last-use telemetry is intentionally best effort and is not needed for authorization.
-  try { saveGrants(); } catch {}
+  // Last-use telemetry is best effort and not needed for authorization. Persisting it is a
+  // durable (fsync'd) rewrite of the grants file, so do it at most once per interval per grant
+  // instead of on every request.
+  const now = Date.now();
+  if (!g.lastUsed || now - g.lastUsed >= GRANT_LASTUSED_PERSIST_MS) {
+    g.lastUsed = now;
+    try { saveGrants(); } catch {}
+  }
   return g;
 }
 function requireGrant(req, res, scope) {
@@ -2811,7 +2851,7 @@ const routes = {
     if (!key || key.length > 200) return json(res, 400, { error: 'Idempotency-Key required' });
     return withStateLock(grant.uid, async () => {
       let record;
-      try { record = readStateRecord(grant.uid); } catch (e) { return storageFailure(res, e); }
+      try { record = readStateRecord(grant.uid, { fresh: true }); } catch (e) { return storageFailure(res, e); }
       const S = record.state || { routines: [], week: {}, dayPlan: {}, customEx: [], workouts: [], bodyweight: [] };
       const proposals = Array.isArray(S.proposals) ? S.proposals : [];
       const prior = proposals.find(p => p.requestId === key);
@@ -3275,7 +3315,7 @@ async function approveProposal(req, res, id) {
   if (!user) return json(res, 401, { error: 'not signed in' });
   return withStateLock(user.id, async () => {
     let record;
-    try { record = readStateRecord(user.id); } catch (e) { return storageFailure(res, e); }
+    try { record = readStateRecord(user.id, { fresh: true }); } catch (e) { return storageFailure(res, e); }
     const S = record.state;
     const proposal = (S?.proposals || []).find(p => p.id === id);
     if (!proposal) return json(res, 404, { error: 'no such proposal' });

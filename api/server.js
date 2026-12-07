@@ -832,6 +832,9 @@ function grantFor(req) {
   return g;
 }
 function requireGrant(req, res, scope) {
+  // A valid token must not look revoked just because storage is unreadable: a 401 makes OAuth
+  // clients discard their tokens and re-authorise, which cannot succeed either.
+  if (grantsError || dbError) { json(res, 503, { error: 'storage_unavailable' }); return null; }
   const grant = grantFor(req);
   if (!grant) {
     res.setHeader('WWW-Authenticate', 'Bearer error="invalid_token"');
@@ -1841,7 +1844,21 @@ function json(res, code, obj, extraHeaders) {
   res.writeHead(code, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', ...(extraHeaders || {}) });
   res.end(body);
 }
-function readBody(req, maxBytes = MAX_BODY, { destroyOnLimit = true } = {}) {
+// MCP write bodies are model-authored; refuse pathological nesting before any recursive
+// walker (canonicalValue, validators) sees it. Iterative so the check itself cannot overflow.
+const MCP_MAX_JSON_DEPTH = 64;
+const MCP_BODY_OPTS = { maxDepth: MCP_MAX_JSON_DEPTH };
+function jsonDepthExceeds(root, max) {
+  const stack = [[root, 1]];
+  while (stack.length) {
+    const [v, d] = stack.pop();
+    if (!v || typeof v !== 'object') continue;
+    if (d > max) return true;
+    for (const c of Array.isArray(v) ? v : Object.values(v)) if (c && typeof c === 'object') stack.push([c, d + 1]);
+  }
+  return false;
+}
+function readBody(req, maxBytes = MAX_BODY, { destroyOnLimit = true, maxDepth = 0 } = {}) {
   return new Promise((resolve, reject) => {
     let size = 0; const chunks = [];
     req.on('data', d => {
@@ -1857,7 +1874,11 @@ function readBody(req, maxBytes = MAX_BODY, { destroyOnLimit = true } = {}) {
     });
     req.on('end', () => {
       if (size > maxBytes) return;
-      try { resolve(chunks.length ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : {}); }
+      try {
+        const parsed = chunks.length ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : {};
+        if (maxDepth && jsonDepthExceeds(parsed, maxDepth)) return reject(new Error('json too deeply nested'));
+        resolve(parsed);
+      }
       catch { reject(new Error('bad json')); }
     });
     req.on('error', reject);
@@ -2265,7 +2286,7 @@ const routes = {
     const grant = requireGrant(req, res, 'routine:write');
     if (!grant) return;
     let body;
-    try { body = await readBody(req, 512 * 1024); } catch { return json(res, 400, { error: 'bad json or routine too large' }); }
+    try { body = await readBody(req, 512 * 1024, MCP_BODY_OPTS); } catch { return json(res, 400, { error: 'bad json or routine too large' }); }
     if (!body || typeof body !== 'object' || Array.isArray(body)) return json(res, 400, { error: 'routine is required' });
     const input = body.routine && typeof body.routine === 'object' ? body.routine : Object.fromEntries(Object.entries(body).filter(([key]) => key !== 'request_id'));
     return mcpStateMutation({
@@ -2287,7 +2308,7 @@ const routes = {
     const grant = requireGrant(req, res, 'exercise:write');
     if (!grant) return;
     let body;
-    try { body = await readBody(req, 256 * 1024); } catch { return json(res, 400, { error: 'bad json or exercise too large' }); }
+    try { body = await readBody(req, 256 * 1024, MCP_BODY_OPTS); } catch { return json(res, 400, { error: 'bad json or exercise too large' }); }
     if (!body || typeof body !== 'object' || Array.isArray(body)) return json(res, 400, { error: 'custom exercise is required' });
     const input = body.exercise && typeof body.exercise === 'object' ? body.exercise : Object.fromEntries(Object.entries(body).filter(([key]) => key !== 'request_id'));
     return mcpStateMutation({
@@ -2311,7 +2332,7 @@ const routes = {
     const grant = requireGrant(req, res, 'equipment:write');
     if (!grant) return;
     let body;
-    try { body = await readBody(req, 128 * 1024); } catch { return json(res, 400, { error: 'bad json or equipment profile too large' }); }
+    try { body = await readBody(req, 128 * 1024, MCP_BODY_OPTS); } catch { return json(res, 400, { error: 'bad json or equipment profile too large' }); }
     if (!body || typeof body !== 'object' || Array.isArray(body)) return json(res, 400, { error: 'equipment profile is required' });
     const input = body.profile && typeof body.profile === 'object' ? body.profile : Object.fromEntries(Object.entries(body).filter(([key]) => !['request_id', 'active'].includes(key)));
     return mcpStateMutation({
@@ -2335,7 +2356,7 @@ const routes = {
     const grant = requireGrant(req, res, 'plan:write');
     if (!grant) return;
     let body;
-    try { body = await readBody(req, 256 * 1024); } catch { return json(res, 400, { error: 'bad json or weekly plan too large' }); }
+    try { body = await readBody(req, 256 * 1024, MCP_BODY_OPTS); } catch { return json(res, 400, { error: 'bad json or weekly plan too large' }); }
     if (!body || typeof body !== 'object' || Array.isArray(body)) return json(res, 400, { error: 'weekly plan is required' });
     const input = body.plan && typeof body.plan === 'object' ? body.plan : Object.fromEntries(Object.entries(body).filter(([key]) => key !== 'request_id'));
     return mcpStateMutation({
@@ -2712,7 +2733,7 @@ const routes = {
     const user = readSession(req);
     if (!user) return json(res, 401, { error: 'not signed in' });
     let body;
-    try { body = await readBody(req, 16 * 1024 * 1024); } catch (e) { return json(res, 400, { error: 'invalid image upload' }); }
+    try { body = await readBody(req, 16 * 1024 * 1024, MCP_BODY_OPTS); } catch (e) { return json(res, 400, { error: 'invalid image upload' }); }
     let image;
     const reportImageStats = () => {
       if (TEST_IMAGE_STATS) res.setHeader('X-OpenGym-Image-Processing-Peak', String(imageProcessingPeak));
@@ -2762,7 +2783,7 @@ const routes = {
     const key = String(req.headers['idempotency-key'] || '').trim();
     if (!key || key.length > 200) return json(res, 400, { error: 'Idempotency-Key required' });
     let body;
-    try { body = await readBody(req, 256 * 1024); }
+    try { body = await readBody(req, 256 * 1024, MCP_BODY_OPTS); }
     catch { return json(res, 400, { error: 'bad json or workout too large' }); }
     if (!body || typeof body !== 'object' || Array.isArray(body) || !body.workout || typeof body.workout !== 'object' || Array.isArray(body.workout)) {
       return json(res, 400, { error: 'workout is required' });
@@ -2845,7 +2866,7 @@ const routes = {
     const grant = requireGrant(req, res, 'routine:propose');
     if (!grant) return;
     let body;
-    try { body = await readBody(req, 256 * 1024); } catch { return json(res, 400, { error: 'bad json or proposal too large' }); }
+    try { body = await readBody(req, 256 * 1024, MCP_BODY_OPTS); } catch { return json(res, 400, { error: 'bad json or proposal too large' }); }
     if (!body || typeof body !== 'object' || Array.isArray(body)) return json(res, 400, { error: 'routine draft is invalid' });
     const key = String(req.headers['idempotency-key'] || body.request_id || '').trim();
     if (!key || key.length > 200) return json(res, 400, { error: 'Idempotency-Key required' });
@@ -3126,7 +3147,7 @@ async function updateMcpRoutine(req, res, id) {
   if (!grant) return;
   if (!isSafeId(id)) return json(res, 404, { error: 'no such routine' });
   let body;
-  try { body = await readBody(req, 512 * 1024); } catch { return json(res, 400, { error: 'bad json or routine too large' }); }
+  try { body = await readBody(req, 512 * 1024, MCP_BODY_OPTS); } catch { return json(res, 400, { error: 'bad json or routine too large' }); }
   if (!body || typeof body !== 'object' || Array.isArray(body)) return json(res, 400, { error: 'routine changes are required' });
   const input = body.changes && typeof body.changes === 'object'
     ? body.changes
@@ -3151,7 +3172,7 @@ async function updateMcpExercise(req, res, id) {
   if (!grant) return;
   if (!isSafeId(id)) return json(res, 404, { error: 'no such custom exercise' });
   let body;
-  try { body = await readBody(req, 256 * 1024); } catch { return json(res, 400, { error: 'bad json or exercise too large' }); }
+  try { body = await readBody(req, 256 * 1024, MCP_BODY_OPTS); } catch { return json(res, 400, { error: 'bad json or exercise too large' }); }
   if (!body || typeof body !== 'object' || Array.isArray(body)) return json(res, 400, { error: 'custom exercise changes are required' });
   const input = body.changes && typeof body.changes === 'object'
     ? body.changes
@@ -3181,7 +3202,7 @@ async function updateMcpEquipment(req, res, id) {
   if (!grant) return;
   if (!isSafeId(id)) return json(res, 404, { error: 'no such equipment profile' });
   let body;
-  try { body = await readBody(req, 128 * 1024); } catch { return json(res, 400, { error: 'bad json or equipment profile too large' }); }
+  try { body = await readBody(req, 128 * 1024, MCP_BODY_OPTS); } catch { return json(res, 400, { error: 'bad json or equipment profile too large' }); }
   if (!body || typeof body !== 'object' || Array.isArray(body)) return json(res, 400, { error: 'equipment profile changes are required' });
   const input = body.changes && typeof body.changes === 'object'
     ? body.changes
@@ -3211,7 +3232,7 @@ async function uploadMcpExerciseImage(req, res, id) {
   const expected = normalizeIfMatch(req.headers['if-match']);
   if (!expected) return json(res, 428, { error: 'If-Match precondition required' });
   let body;
-  try { body = await readBody(req, 14 * 1024 * 1024); } catch { return json(res, 400, { error: 'bad json or image too large' }); }
+  try { body = await readBody(req, 14 * 1024 * 1024, MCP_BODY_OPTS); } catch { return json(res, 400, { error: 'bad json or image too large' }); }
   if (!body || typeof body !== 'object' || Array.isArray(body)) return json(res, 400, { error: 'image data is required' });
   const key = mcpMutationKey(req, body, `image:${id}`);
   if (!key) return json(res, 400, { error: 'Idempotency-Key required' });
@@ -3353,6 +3374,17 @@ coachJobs.setProposalHook((uid, pending) => {
 });
 startCadence({ users: () => db.users, userNow });
 startWarmup();
+// One failure path for every dispatched handler: log it and answer 500 instead of letting a
+// rejected promise escape the request.
+async function guarded(key, res, run) {
+  try { return await run(); }
+  catch (e) {
+    console.error(key, e);
+    if (!res.headersSent) json(res, 500, { error: 'server error' });
+  }
+}
+process.on('unhandledRejection', reason => { console.error('unhandledRejection', reason); });
+
 http.createServer(async (req, res) => {
   // Same-origin (the deployed nginx-proxied web app) never triggers CORS, so this only matters
   // for the paired mobile app calling in from its own WebView origin. It carries no cookie
@@ -3391,18 +3423,18 @@ http.createServer(async (req, res) => {
     return client ? json(res, 200, oauthClientView(client)) : json(res, 404, { error: 'unknown client' });
   }
   const mcpExerciseImageMatch = /^\/api\/mcp\/exercises\/([A-Za-z0-9_-]+)\/image$/.exec(url.pathname);
-  if (mcpExerciseImageMatch && req.method === 'POST') return uploadMcpExerciseImage(req, res, mcpExerciseImageMatch[1]);
+  if (mcpExerciseImageMatch && req.method === 'POST') return guarded(key, res, () => uploadMcpExerciseImage(req, res, mcpExerciseImageMatch[1]));
   const mcpRoutineMatch = /^\/api\/mcp\/routines\/([A-Za-z0-9_-]+)$/.exec(url.pathname);
-  if (mcpRoutineMatch && req.method === 'PUT') return updateMcpRoutine(req, res, mcpRoutineMatch[1]);
+  if (mcpRoutineMatch && req.method === 'PUT') return guarded(key, res, () => updateMcpRoutine(req, res, mcpRoutineMatch[1]));
   const mcpExerciseMatch = /^\/api\/mcp\/exercises\/([A-Za-z0-9_-]+)$/.exec(url.pathname);
-  if (mcpExerciseMatch && req.method === 'PUT') return updateMcpExercise(req, res, mcpExerciseMatch[1]);
+  if (mcpExerciseMatch && req.method === 'PUT') return guarded(key, res, () => updateMcpExercise(req, res, mcpExerciseMatch[1]));
   const mcpEquipmentMatch = /^\/api\/mcp\/equipment\/([A-Za-z0-9_-]+)$/.exec(url.pathname);
-  if (mcpEquipmentMatch && req.method === 'PUT') return updateMcpEquipment(req, res, mcpEquipmentMatch[1]);
+  if (mcpEquipmentMatch && req.method === 'PUT') return guarded(key, res, () => updateMcpEquipment(req, res, mcpEquipmentMatch[1]));
   const proposalMatch = /^\/api\/mcp\/proposals\/([A-Za-z0-9_-]+)$/.exec(url.pathname);
-  if (proposalMatch && req.method === 'GET') return getProposal(req, res, proposalMatch[1]);
+  if (proposalMatch && req.method === 'GET') return guarded(key, res, () => getProposal(req, res, proposalMatch[1]));
   if (proposalMatch && req.method === 'POST') {
     if (!csrfOk(req, key)) return json(res, 403, { error: 'cross-origin request refused' });
-    return approveProposal(req, res, proposalMatch[1]);
+    return guarded(key, res, () => approveProposal(req, res, proposalMatch[1]));
   }
   const handler = routes[key];
   if (!handler) return json(res, 404, { error: 'not found' });
@@ -3413,9 +3445,5 @@ http.createServer(async (req, res) => {
     console.warn('refused cross-origin', key, 'origin=' + req.headers.origin, 'expected=' + ORIGIN);
     return json(res, 403, { error: 'cross-origin request refused' });
   }
-  try { await handler(req, res); }
-  catch (e) {
-    console.error(key, e);
-    if (!res.headersSent) json(res, 500, { error: 'server error' });
-  }
+  return guarded(key, res, () => handler(req, res));
 }).listen(PORT, () => console.log(`gym-api on :${PORT} (rpID=${RP_ID}, origin=${ORIGIN})`));

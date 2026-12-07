@@ -18,6 +18,7 @@ const AUTHORIZATION_METADATA = `${ISSUER}/.well-known/oauth-authorization-server
 const sessions = new Map()
 const SESSION_TTL_MS = 30 * 60 * 1000
 const MAX_SESSIONS = 100
+const MAX_SESSIONS_PER_USER = 20
 const oauthPending = new Map()
 const oauthCodes = new Map()
 // A browser or connector may retry a successful form POST when the redirect response is lost.
@@ -30,9 +31,25 @@ const OAUTH_MAX_ENTRIES = 1000
 // base64/JSON overhead. The per-tool schema and API still enforce the 14 MiB encoded/10 MiB raw
 // image bounds; this is only the transport ceiling and remains finite.
 const MAX_JSON_BODY = 16 * 1024 * 1024
+function dropSession(id) {
+  const session = sessions.get(id)
+  sessions.delete(id)
+  if (!session?.transport) return
+  // transport.onclose deletes the map entry again; that is harmless.
+  try { Promise.resolve(session.transport.close()).catch(() => {}) } catch { /* already closed */ }
+}
 function pruneSessions() {
   const cutoff = Date.now() - SESSION_TTL_MS
-  for (const [id, session] of sessions) if (session.lastSeen < cutoff) sessions.delete(id)
+  for (const [id, session] of sessions) if (session.lastSeen < cutoff) dropSession(id)
+}
+// Evict the least-recently-used sessions of one user until a new one fits under the per-user cap.
+function evictForUser(uid) {
+  for (;;) {
+    let oldestId = null, oldest = Infinity, count = 0
+    for (const [id, s] of sessions) if (s.uid === uid) { count++; if (s.lastSeen < oldest) { oldest = s.lastSeen; oldestId = id } }
+    if (count < MAX_SESSIONS_PER_USER || oldestId == null) return
+    dropSession(oldestId)
+  }
 }
 setInterval(pruneSessions, 5 * 60 * 1000).unref()
 const scopes = {
@@ -975,13 +992,18 @@ async function handle(req, res) {
   const sessionId = req.headers['mcp-session-id']
   pruneSessions()
   let current = sessionId ? sessions.get(String(sessionId)) : null
-  if (current && current.lastSeen < Date.now() - SESSION_TTL_MS) { sessions.delete(String(sessionId)); current = null }
+  if (current && current.lastSeen < Date.now() - SESSION_TTL_MS) { dropSession(String(sessionId)); current = null }
   try {
     const auth = await introspect(token)
     if (current && current.token !== token) return unauthorized(res)
     if (current) current.lastSeen = Date.now()
+    if (!current && sessionId) {
+      // Streamable HTTP: an unknown or expired session id must be 404 so the client re-initialises.
+      return jsonResponse(res, 404, { error: 'session_not_found' })
+    }
     if (!current) {
       if (req.method !== 'POST') { res.writeHead(400); return res.end('missing session') }
+      evictForUser(auth.user.id)
       if (sessions.size >= MAX_SESSIONS) { res.writeHead(429, { 'Content-Type': 'application/json' }); return res.end(JSON.stringify({ error: 'too many MCP sessions' })) }
       const body = await readJsonBody(req)
       if (body.method !== 'initialize') { res.writeHead(400); return res.end('initialize required') }
@@ -1003,6 +1025,8 @@ async function handle(req, res) {
   } catch (error) {
     if (res.headersSent) return
     if (error.status === 401) return unauthorized(res)
+    // A 5xx from the API (e.g. storage unavailable) is not a bad token; never turn it into 401.
+    if (error.status >= 500) return jsonResponse(res, 503, { error: 'storage_unavailable' })
     jsonResponse(res, error.status || 500, { error: error.message })
   }
 }
